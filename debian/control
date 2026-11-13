@@ -16,6 +16,7 @@ Depends: ${misc:Depends},
          mawk,
          xorriso,
          squashfs-tools,
+         minios-dpkg-state (>= 12.0.0),
          e2fsprogs
 Recommends: minios-tools (>= 1.6.3),
             polkitd | policykit-1,

@@ -1094,6 +1094,16 @@ assert overlay["entry_count"] == 8
     [ "$(<"$STATE/image-overlay.destination")" = minios/02-image-overlay.sb ]
 }
 
+@test "image overlay refuses a monolithic module dpkg status" {
+    overlay="$TEST_ROOT/old-format overlay"
+    mkdir -p "$overlay/var/lib/dpkg"
+    write_file "$overlay/var/lib/dpkg/status" 'legacy database'
+    run_compose --overlay-directory "$overlay"
+    [ "$status" -ne 0 ]
+    assert_output_contains 'Monolithic module status is not supported'
+    [ ! -e "$OUTPUT" ]
+}
+
 @test "overlay plus session capture receives consecutive last-load module orders" {
     overlay="$TEST_ROOT/combined overlay"
     mkdir -p "$overlay/etc"

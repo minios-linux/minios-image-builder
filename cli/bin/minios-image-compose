@@ -4,7 +4,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 SYSTEMNAME="MiniOS"
 export TEXTDOMAIN="minios-image-compose"
 
@@ -1787,6 +1787,13 @@ if [[ $OVERLAY_DIRECTORY_SET == true ]]; then
     overlay_input_fingerprint=${overlay_values[0]}
     overlay_entry_count=${overlay_values[1]}
     overlay_module=$TEMP_DIR/$overlay_basename
+    if [[ -e $overlay_snapshot/var/lib/dpkg/status || -L $overlay_snapshot/var/lib/dpkg/status ]]; then
+        die 1 "Monolithic module status is not supported; prepare the overlay with minios-dpkg-state pack first."
+    fi
+    if [[ -e $overlay_snapshot/var/lib/dpkg/status.d || -L $overlay_snapshot/var/lib/dpkg/status.d ]]; then
+        /usr/bin/minios-dpkg-state validate "$overlay_snapshot" ||
+            die 1 "Image overlay contains invalid module dpkg state; prepare it with minios-dpkg-state pack first."
+    fi
     if ! run_command "$MKSQUASHFS_BIN" "$overlay_snapshot" "$overlay_module" \
         -comp zstd -b 1024K -always-use-fragments -noappend -all-root; then
         die 1 "$(gettext "Failed to create image overlay module")"

@@ -8,6 +8,11 @@ The application runs inside MiniOS and never source-builds MiniOS or modifies so
 
 ## Workflow
 
+Customization overlays that contain dpkg metadata must use the decomposed
+module layout prepared with `minios-dpkg-state pack`. A monolithic module
+status is not accepted. Package-bearing modules from previous MiniOS builds
+are not supported; use module inputs matching the current build.
+
 1. **Source** selects and fingerprints the current session, a MiniOS ISO file, or an optical disc without blocking the GTK main loop.
 2. **Content** shows every source module, keeps required core and kernel modules locked, and leaves active external modules opt-in.
 3. **Settings** configures output, allowlisted system defaults, boot behavior and appearance, an optional project filesystem layer, and optional writable-session capture. Session changes are available only for the running-session source, while every source module remains selected and every active external root module is included. Expert controls stay collapsed by default.

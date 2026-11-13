@@ -1,3 +1,12 @@
+minios-image-builder (1.5.2) unstable; urgency=medium
+
+  * Validate decomposed dpkg metadata in customization overlays and reject
+    monolithic module status before publishing the overlay module.
+  * Require minios-dpkg-state for the current MiniOS module layout and cover
+    raw-status overlay rejection in the normal CLI regression suite.
+
+ -- crims0n <crims0n@minios.dev>  Fri, 13 Nov 2026 16:12:04 +0300
+
 minios-image-builder (1.5.1) unstable; urgency=medium
 
   * Show the Image Builder desktop entry in KDE application menus.
