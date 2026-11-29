@@ -4,7 +4,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.2"
+VERSION="1.5.3"
 SYSTEMNAME="MiniOS"
 export TEXTDOMAIN="minios-image-compose"
 
@@ -815,34 +815,61 @@ fi
 
 phase prepare "$(gettext "Preparing ISO build")"
 
-find_minios_source() {
-    local root=""
-    local candidate
-    local boot_dir
-    local -a kernels
-    local -a initramfs
+has_minios_boot_files() (
+    local boot_dir=$1/boot
+    [[ -d $boot_dir ]] || return 1
+    shopt -s nullglob
+    local -a kernels=("$boot_dir"/vmlinuz*)
+    local -a initramfs=("$boot_dir"/initrfs* "$boot_dir"/initrd*)
+    (( ${#kernels[@]} > 0 && ${#initramfs[@]} > 0 ))
+)
 
-    if [[ -d /run/initramfs/memory ]]; then
-        root=/run/initramfs/memory
-    elif [[ -d /lib/live/mount ]]; then
-        root=/lib/live/mount
+find_minios_source() {
+    local prefix="" resolver="/usr/bin/minios-data-path"
+    local root candidate status
+    if [[ $SOURCE_TEST_MODE == true ]]; then
+        prefix=${MINIOS_TOOLS_TEST_ROOT%/}
+        resolver=$prefix$resolver
+    fi
+
+    if [[ -e $resolver || -L $resolver ]]; then
+        if [[ $SOURCE_TEST_MODE != true ]]; then
+            resolver=$(trusted_executable "$resolver") || return 2
+        fi
+        if candidate=$("$ENV_BIN" -i PATH="$SYSTEM_TOOL_PATH" "$resolver"); then
+            # A reported live source is authoritative, even if it can't be composed.
+            [[ $candidate == /* && ! -L $candidate ]] &&
+                ! contains_line_break "$candidate" &&
+                has_minios_boot_files "$candidate" || return 2
+            printf '%s\n' "$candidate"
+            return 0
+        else
+            status=$?
+            (( status == 1 )) || return 2
+        fi
+    else
+        # Do not guess when the initramfs recorded a selection we cannot resolve.
+        for candidate in "$prefix/run/initramfs/minios-data-path" \
+                         "$prefix/run/initramfs/var/log/from.log" \
+                         "$prefix/run/initramfs/log/from.log"; do
+            [[ ! -e $candidate && ! -L $candidate ]] || return 3
+        done
+    fi
+
+    # Older MiniOS/live systems may not have the resolver or a recognized source.
+    if [[ -d $prefix/run/initramfs/memory ]]; then
+        root=$prefix/run/initramfs/memory
+    elif [[ -d $prefix/lib/live/mount ]]; then
+        root=$prefix/lib/live/mount
     else
         return 1
     fi
-
-    shopt -s nullglob
     for candidate in "$root/data/minios" "$root/medium/minios" "$root/iso/minios"; do
-        boot_dir=$candidate/boot
-        [[ -d $boot_dir ]] || continue
-        kernels=("$boot_dir"/vmlinuz*)
-        initramfs=("$boot_dir"/initrfs* "$boot_dir"/initrd*)
-        if (( ${#kernels[@]} > 0 && ${#initramfs[@]} > 0 )); then
+        if has_minios_boot_files "$candidate"; then
             printf '%s\n' "$candidate"
-            shopt -u nullglob
             return 0
         fi
     done
-    shopt -u nullglob
     return 1
 }
 
@@ -856,21 +883,25 @@ if [[ $SOURCE_OPTION_SET == true ]]; then
         die 2 "$(gettext "Cannot canonicalize MiniOS source:") $SOURCE_INPUT"
     fi
 else
-    if ! discovered_source=$(find_minios_source); then
-        die 2 "$(gettext "Cannot find MiniOS source directory with boot files")"
-    fi
-    if ! MINIOS=$(realpath -e -- "$discovered_source"); then
-        die 2 "$(gettext "Cannot canonicalize MiniOS source:") $discovered_source"
+    if discovered_source=$(find_minios_source); then
+        if ! MINIOS=$(realpath -e -- "$discovered_source"); then
+            die 2 "$(gettext "Cannot canonicalize MiniOS source:") $discovered_source"
+        fi
+    else
+        case $? in
+        2) die 2 "$(gettext "The selected running MiniOS source is invalid or has no usable boot files; use --source to choose another tree")" ;;
+        3) die 2 "$(gettext "Running MiniOS source selection requires /usr/bin/minios-data-path; update minios-tools or specify --source")" ;;
+        *) die 2 "$(gettext "Cannot find MiniOS source directory with boot files")" ;;
+        esac
     fi
 fi
 
 CAPTURE_SOURCE_IS_RUNNING=false
 if [[ -n $CAPTURE_CHANGES ]]; then
-    if running_source_candidate=$(find_minios_source 2>/dev/null) &&
-       running_source_canonical=$(realpath -e -- "$running_source_candidate" 2>/dev/null) &&
-       [[ $running_source_canonical == "$MINIOS" ]]; then
-        CAPTURE_SOURCE_IS_RUNNING=true
-    elif [[ $SOURCE_OPTION_SET == false ]]; then
+    if [[ $SOURCE_OPTION_SET == false ]] ||
+       { running_source_candidate=$(find_minios_source 2>/dev/null) &&
+         running_source_canonical=$(realpath -e -- "$running_source_candidate" 2>/dev/null) &&
+         [[ $running_source_canonical == "$MINIOS" ]]; }; then
         CAPTURE_SOURCE_IS_RUNNING=true
     fi
 fi

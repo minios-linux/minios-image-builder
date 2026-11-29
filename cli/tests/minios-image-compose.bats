@@ -169,6 +169,10 @@ assert_process_gone() {
 }
 
 run_compose() {
+    local -a source_args=(--source "$SOURCE")
+    if [[ ${AUTO_SOURCE:-false} == true ]]; then
+        source_args=()
+    fi
     run env \
         PATH="$STUBS:$SYSTEM_PATH" \
         TMPDIR="$TEMP_ROOT" \
@@ -217,7 +221,7 @@ run_compose() {
         TOOL_EUID_LOG="$TOOL_EUID_LOG" \
         NO_COLOR=1 \
         "$COMPOSE" \
-        --source "$SOURCE" \
+        "${source_args[@]}" \
         --config "$CONFIG" \
         --name "$OUTPUT" \
         "$@"
@@ -285,6 +289,103 @@ assert_build_arg_pair() {
         fi
     done
     return 1
+}
+
+write_data_path_resolver() {
+    local resolver="$TEST_ROOT/usr/bin/minios-data-path"
+    local exit_status=$1
+    local selected_path=${2:-}
+    mkdir -p "${resolver%/*}"
+    {
+        printf '#!/bin/bash\n'
+        printf 'touch -- %q\n' "$TEST_ROOT/resolver-invoked"
+        if [[ -n $selected_path ]]; then
+            printf 'printf "%%s\\n" %q\n' "$selected_path"
+        fi
+        printf 'exit %s\n' "$exit_status"
+    } >"$resolver"
+    chmod 0755 "$resolver"
+}
+
+prepare_live_sources() {
+    LIVE_DATA="$TEST_ROOT/run/initramfs/memory/data"
+    LEGACY_SOURCE="$LIVE_DATA/minios"
+    CUSTOM_SOURCE="$LIVE_DATA/systems/A with spaces"
+    mkdir -p "${CUSTOM_SOURCE%/*}"
+    cp -a "$SOURCE" "$LEGACY_SOURCE"
+    cp -a "$SOURCE" "$CUSTOM_SOURCE"
+    write_file "$LEGACY_SOURCE/legacy-only.txt" legacy
+    write_file "$CUSTOM_SOURCE/custom-only.txt" custom
+}
+
+@test "automatic live discovery prefers the selected nested source and keeps /minios grafts" {
+    prepare_live_sources
+    write_data_path_resolver 0 "$CUSTOM_SOURCE"
+    AUTO_SOURCE=true run_compose
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+    grep -Fqx '/minios/custom-only.txt' "$STATE/tree"
+    ! grep -Fq '/legacy-only.txt' "$STATE/tree"
+    ! grep -Fq '/systems/' "$STATE/tree"
+}
+
+@test "invalid running source selection does not fall back but explicit source still works" {
+    prepare_live_sources
+    write_data_path_resolver 2
+    AUTO_SOURCE=true run_compose
+
+    [ "$status" -eq 2 ]
+    assert_output_contains 'selected running MiniOS source is invalid'
+    [ ! -e "$OUTPUT" ]
+    [ -e "$TEST_ROOT/resolver-invoked" ]
+    rm -- "$TEST_ROOT/resolver-invoked"
+
+    AUTO_SOURCE=true run_compose --source "$LEGACY_SOURCE"
+
+    [ "$status" -eq 0 ]
+    [ ! -e "$TEST_ROOT/resolver-invoked" ]
+    grep -Fqx '/minios/legacy-only.txt' "$STATE/tree"
+}
+
+@test "a selected tree without kernel files does not fall back to a bootable decoy" {
+    prepare_live_sources
+    rm -- "$CUSTOM_SOURCE/boot/vmlinuz-test"
+    write_data_path_resolver 0 "$CUSTOM_SOURCE"
+    AUTO_SOURCE=true run_compose
+
+    [ "$status" -eq 2 ]
+    assert_output_contains 'no usable boot files'
+    [ ! -e "$OUTPUT" ]
+}
+
+@test "legacy discovery works with no resolver or when the resolver has no live source" {
+    prepare_live_sources
+    AUTO_SOURCE=true run_compose
+
+    [ "$status" -eq 0 ]
+    grep -Fqx '/minios/legacy-only.txt' "$STATE/tree"
+
+    write_data_path_resolver 1
+    AUTO_SOURCE=true run_compose --overwrite
+
+    [ "$status" -eq 0 ]
+    [ -e "$TEST_ROOT/resolver-invoked" ]
+    grep -Fqx '/minios/legacy-only.txt' "$STATE/tree"
+}
+
+@test "recorded selections require the resolver even when a legacy source exists" {
+    prepare_live_sources
+    runtime_dir="$TEST_ROOT/run/initramfs"
+    for record in minios-data-path var/log/from.log log/from.log; do
+        write_file "$runtime_dir/$record" /systems/A
+        AUTO_SOURCE=true run_compose
+
+        [ "$status" -eq 2 ]
+        assert_output_contains 'requires /usr/bin/minios-data-path'
+        [ ! -e "$OUTPUT" ]
+        rm -- "$runtime_dir/$record"
+    done
 }
 
 @test "explicit source config manifest and volume label reach xorriso" {
@@ -1511,11 +1612,12 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
         real_savechanges="$BATS_TEST_DIRNAME/../../../minios-tools/bin/savechanges"
     [ -f "$real_savechanges" ] || skip 'savechanges is not available'
     cp -- "$real_savechanges" "$CAPTURE_STUB"
-    real_savechanges_engine="${real_savechanges%/*}/../lib/minios_savechanges_engine.py"
-    if [ -f "$real_savechanges_engine" ]; then
-        cp -- "$real_savechanges_engine" \
-            "$capture_source/lib/minios_savechanges_engine.py"
-    fi
+    for library in minios_savechanges_engine.py minios_live_paths.py; do
+        source_library="${real_savechanges%/*}/../lib/$library"
+        if [[ -f $source_library ]]; then
+            cp -- "$source_library" "$capture_source/lib/$library"
+        fi
+    done
     cp -- "$BATS_TEST_DIRNAME/.source-test-context" "$capture_source/tests/.source-test-context"
     cp -- "$real_mksquashfs" "$capture_tools/mksquashfs"
     cp -- "$real_unsquashfs" "$capture_tools/unsquashfs"

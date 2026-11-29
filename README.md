@@ -6,6 +6,14 @@ MiniOS Image Builder is a GTK3 workspace for customizing and remastering MiniOS.
 
 The application runs inside MiniOS and never source-builds MiniOS or modifies source media. The source can be the current session, a MiniOS ISO file, or an optical disc. ISO and optical-disc sources are mounted read-only through `udisksctl`. Session changes belong only to the running-session source and are never available for a separately selected ISO file or optical disc.
 
+Running-session discovery in the GUI and CLI uses `minios-data-path` from
+`minios-tools` when available. If the running source was selected with `from=`,
+discovery uses that tree, not a second installation at the default location.
+An invalid selection stops automatic discovery, as does a recorded selection
+without the resolver installed. A separately selected ISO or disc, or an
+explicit `minios-image-compose --source`, still works. Composed images always
+put the content tree at `/minios`.
+
 ## Workflow
 
 Customization overlays that contain dpkg metadata must use the decomposed

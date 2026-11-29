@@ -125,6 +125,12 @@ DEFAULT_RUNNING_ROOTS = (
     ('dracut', '/lib/live/mount'),
 )
 SOURCE_SUBDIRECTORIES = ('data', 'medium', 'iso')
+DATA_PATH_RESOLVER = '/usr/bin/minios-data-path'
+DATA_PATH_AUTHORITY_FILES = (
+    '/run/initramfs/minios-data-path',
+    '/run/initramfs/var/log/from.log',
+    '/run/initramfs/log/from.log',
+)
 # Source backends that name a read-only mounted MiniOS medium (ISO image file
 # or optical disc) whose minios/ tree sits at the mount root.
 MOUNTED_SOURCE_BACKENDS = ('iso', 'optical')
@@ -3979,14 +3985,52 @@ def _normalize_roots(roots=None, livekit_root=None, dracut_root=None):
     return tuple(result)
 
 
+def _resolve_running_source_path():
+    """Return the selected path, None for legacy discovery, or raise."""
+    if not os.path.lexists(DATA_PATH_RESOLVER):
+        if any(os.path.lexists(path) for path in DATA_PATH_AUTHORITY_FILES):
+            raise SourceInspectionError(
+                'Running MiniOS source selection requires /usr/bin/'
+                'minios-data-path; update minios-tools.')
+        return None
+    try:
+        result = subprocess.run(
+            [DATA_PATH_RESOLVER], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=5,
+            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SourceInspectionError(
+            'Cannot run minios-data-path: {}'.format(error))
+    if result.returncode == 1:
+        return None
+    if result.returncode == 2:
+        raise SourceInspectionError('The selected running MiniOS source is invalid.')
+    if result.returncode != 0:
+        raise SourceInspectionError(
+            'minios-data-path failed with status {}.'.format(result.returncode))
+    path = os.fsdecode(result.stdout.rstrip(b'\n'))
+    if not os.path.isabs(path) or any(char in path for char in '\r\n\x00'):
+        raise SourceInspectionError('minios-data-path did not return an absolute path.')
+    return path
+
+
 def discover_running_source(roots=None, livekit_root=None, dracut_root=None,
                             mounts_path='/proc/mounts',
                             sys_block_root='/sys/class/block',
                             runtime_release_path='/etc/minios-release',
                             subdirectories=None,
                             reuse_readonly_modules=True):
-    """Discover livekit/dracut data, medium, or iso MiniOS source trees."""
+    """Discover the selected MiniOS session source or inspect explicit roots."""
     roots = _normalize_roots(roots, livekit_root, dracut_root)
+    running_paths = {path for _, path in DEFAULT_RUNNING_ROOTS}
+    selected_path = None
+    if any(path in running_paths and backend not in MOUNTED_SOURCE_BACKENDS
+           for backend, path in roots):
+        try:
+            selected_path = _resolve_running_source_path()
+        except SourceInspectionError as error:
+            return SourceInfo(SOURCE_ERROR, diagnostics=(Diagnostic(
+                'error', 'running_source_resolution_failed', str(error)),))
     if subdirectories is None:
         subdirectories = SOURCE_SUBDIRECTORIES
     candidates = []
@@ -4005,8 +4049,19 @@ def discover_running_source(roots=None, livekit_root=None, dracut_root=None,
         if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
             continue
         existing_roots += 1
-        for category in subdirectories:
-            source_path = os.path.join(root_path, category, 'minios')
+        if selected_path is not None:
+            if (root_path not in running_paths or
+                    backend in MOUNTED_SOURCE_BACKENDS):
+                continue
+            relative = os.path.relpath(selected_path, os.path.realpath(root_path))
+            category = relative.split(os.sep, 1)[0]
+            if category not in SOURCE_SUBDIRECTORIES + ('toram',):
+                continue
+            source_paths = ((category, selected_path),)
+        else:
+            source_paths = ((category, os.path.join(root_path, category, 'minios'))
+                            for category in subdirectories)
+        for category, source_path in source_paths:
             try:
                 source_stat = os.lstat(source_path)
             except OSError as error:
@@ -4043,6 +4098,11 @@ def discover_running_source(roots=None, livekit_root=None, dracut_root=None,
                 continue
             candidates.append((backend, root_path, category, source_path))
     if not candidates:
+        if selected_path is not None:
+            errors.append(Diagnostic(
+                'error', 'selected_running_source_unusable',
+                'The selected running MiniOS source has no usable boot directory.',
+                selected_path))
         if errors:
             return SourceInfo(SOURCE_ERROR,
                               diagnostics=tuple(errors + diagnostics))

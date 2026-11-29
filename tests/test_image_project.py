@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -612,6 +613,102 @@ def test_discovery_supports_both_roots_and_all_source_categories(
     assert info.backend == backend_name
     assert info.media_category == category
     assert info.source_path == str(source)
+
+
+def _running_source_fixture(tmp_path, monkeypatch, status, selected=None):
+    root, source, mounts, sys_block, release, _ = _make_source(tmp_path)
+    resolver = tmp_path / 'minios-data-path'
+    if status is not None:
+        script = '#!/bin/sh\n'
+        if selected is not None:
+            script += 'printf "%s\\n" {}\n'.format(shlex.quote(str(root / selected)))
+        script += 'exit {}\n'.format(status)
+        _write(resolver, script.encode('utf-8')).chmod(0o755)
+    monkeypatch.setattr(backend, 'DATA_PATH_RESOLVER', str(resolver))
+    monkeypatch.setattr(backend, 'DEFAULT_RUNNING_ROOTS', (('livekit', str(root)),))
+    monkeypatch.setattr(backend, 'DATA_PATH_AUTHORITY_FILES', tuple(
+        str(tmp_path / path.lstrip('/'))
+        for path in backend.DATA_PATH_AUTHORITY_FILES))
+    kwargs = {'mounts_path': str(mounts), 'sys_block_root': str(sys_block),
+              'runtime_release_path': str(release)}
+    return root, source, kwargs
+
+
+@pytest.mark.parametrize('selected,category', [
+    ('data/systems/A with spaces', 'data'),
+    ('iso/minios', 'iso'),
+    ('toram', 'toram'),
+])
+def test_discovery_prefers_the_selected_running_tree(
+        tmp_path, monkeypatch, selected, category):
+    root, decoy, kwargs = _running_source_fixture(
+        tmp_path, monkeypatch, 0, selected)
+    source = root / selected
+    source.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(str(decoy), str(source))
+    _fake_module(source / '09-custom.sb')
+
+    info = backend.discover_running_source(**kwargs)
+
+    assert info.supported
+    assert info.root_path == str(root)
+    assert info.source_path == str(source)
+    assert info.media_category == category
+    assert '09-custom.sb' in {module.basename for module in info.modules}
+    assert 'multiple_minios_sources' not in {
+        diagnostic.code for diagnostic in info.diagnostics}
+
+
+def test_discovery_rejects_invalid_authority_without_affecting_mounted_sources(
+        tmp_path, monkeypatch):
+    root, decoy, kwargs = _running_source_fixture(tmp_path, monkeypatch, 2)
+
+    invalid = backend.discover_running_source(**kwargs)
+    mounted = backend.discover_mounted_source(str(decoy.parent), **kwargs)
+
+    assert invalid.status == backend.SOURCE_ERROR
+    assert invalid.diagnostics[0].code == 'running_source_resolution_failed'
+    assert mounted.supported
+    assert mounted.source_path == str(decoy)
+
+
+def test_discovery_does_not_fall_back_when_selected_tree_has_no_real_boot_dir(
+        tmp_path, monkeypatch):
+    root, decoy, kwargs = _running_source_fixture(
+        tmp_path, monkeypatch, 0, 'data/systems/A')
+    source = root / 'data/systems/A'
+    source.mkdir(parents=True)
+    (source / 'boot').symlink_to(decoy / 'boot')
+
+    info = backend.discover_running_source(**kwargs)
+
+    assert info.status == backend.SOURCE_ERROR
+    assert info.diagnostics[0].code == 'selected_running_source_unusable'
+    assert info.diagnostics[0].path == str(source)
+
+
+@pytest.mark.parametrize('status', [None, 1])
+def test_discovery_uses_legacy_root_when_no_running_selection_is_available(
+        tmp_path, monkeypatch, status):
+    _, legacy, kwargs = _running_source_fixture(tmp_path, monkeypatch, status)
+
+    info = backend.discover_running_source(**kwargs)
+
+    assert info.supported
+    assert info.source_path == str(legacy)
+
+
+@pytest.mark.parametrize('record', backend.DATA_PATH_AUTHORITY_FILES)
+def test_discovery_requires_resolver_for_recorded_running_source(
+        tmp_path, monkeypatch, record):
+    _, _, kwargs = _running_source_fixture(tmp_path, monkeypatch, None)
+    _write(tmp_path / record.lstrip('/'), b'/systems/A\n')
+
+    info = backend.discover_running_source(**kwargs)
+
+    assert info.status == backend.SOURCE_ERROR
+    assert info.diagnostics[0].code == 'running_source_resolution_failed'
+    assert 'requires /usr/bin/minios-data-path' in info.diagnostics[0].message
 
 
 def test_initramfs_implementation_is_detected_from_marker(tmp_path):
