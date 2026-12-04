@@ -65,6 +65,32 @@ write_file() {
     printf '%s\n' "$*" >"$path"
 }
 
+pack_fixture_module() {
+    local module=$1
+    local tree=$2
+    local mksquashfs
+    mksquashfs=$(PATH="$SYSTEM_PATH" command -v mksquashfs) || skip 'mksquashfs is not installed'
+    PATH="$SYSTEM_PATH" command -v unsquashfs >/dev/null || skip 'unsquashfs is not installed'
+    rm -f -- "$module"
+    "$mksquashfs" "$tree" "$module" -noappend -all-root -processors 1 >/dev/null
+}
+
+make_dpkg_module() {
+    local module=$1
+    local state=$2
+    local format=${3:-minios-dpkg-state 1}
+    local tree="$TEST_ROOT/module fixture $state"
+    if [[ $state == legacy || $state == mixed ]]; then
+        write_file "$tree/var/lib/dpkg/status" \
+            $'Package: legacy-test\nStatus: install ok installed\nArchitecture: all\nVersion: 1\nDescription: Fixture'
+    fi
+    if [[ $state == format1 || $state == mixed ]]; then
+        write_file "$tree/var/lib/dpkg/status.d/format" "$format"
+        mkdir -p "$tree/var/lib/dpkg/status.d/"{records,removed}
+    fi
+    pack_fixture_module "$module" "$tree"
+}
+
 @test "runtime version matches the Debian release" {
     package_version=$(dpkg-parsechangelog \
         -l"$BATS_TEST_DIRNAME/../../debian/changelog" -SVersion)
@@ -212,6 +238,7 @@ run_compose() {
         SAVECHANGES_STUB_REPLACE_OUTPUT_PARENT="${SAVECHANGES_STUB_REPLACE_OUTPUT_PARENT:-false}" \
         SAVECHANGES_STUB_REPLACE_OUTPUT="${SAVECHANGES_STUB_REPLACE_OUTPUT:-}" \
         SAVECHANGES_STUB_MODE="${SAVECHANGES_STUB_MODE:-success}" \
+        SAVECHANGES_STUB_MODULE="${SAVECHANGES_STUB_MODULE:-}" \
         SAVECHANGES_STUB_METADATA_MODE="${SAVECHANGES_STUB_METADATA_MODE:-valid}" \
         SAVECHANGES_STUB_VERSION="${SAVECHANGES_STUB_VERSION:-1.3.0}" \
         SAVECHANGES_STUB_SOURCE="$SOURCE" \
@@ -1205,6 +1232,246 @@ assert overlay["entry_count"] == 8
     [ ! -e "$OUTPUT" ]
 }
 
+@test "legacy package state survives an overlay and capture" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    overlay="$TEST_ROOT/legacy overlay"
+    write_file "$overlay/var/lib/dpkg/status" 'legacy overlay database'
+    SAVECHANGES_STUB_MODULE="$TEST_ROOT/capture fixture.sb"
+    make_dpkg_module "$SAVECHANGES_STUB_MODULE" legacy
+    MKSQUASHFS_STATE="$TEST_ROOT/overlay snapshot"
+
+    run_compose --overlay-directory "$overlay" --capture-changes exact
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+    [ "$(<"$MKSQUASHFS_STATE/tree/var/lib/dpkg/status")" = 'legacy overlay database' ]
+    [ "$(<"$STATE/session-capture.destination")" = minios/03-session-changes.sb ]
+}
+
+@test "exact cumulative dpkg status marker works alongside unmarked legacy modules" {
+    tree="$TEST_ROOT/cumulative source"
+    write_file "$tree/var/lib/dpkg/status" 'legacy database'
+    write_file "$tree/var/lib/dpkg/.minios-cumulative-status" 'minios-cumulative-status 1'
+    pack_fixture_module "$SOURCE/00-core-amd64.sb" "$tree"
+
+    added="$TEST_ROOT/unmarked.sb"
+    make_dpkg_module "$added" legacy
+    tree="$TEST_ROOT/module fixture legacy"
+    write_file "$tree/var/lib/dpkg/.minios-cumulative-status.bak" 'not a marker'
+    write_file "$tree/etc/.minios-cumulative-status" 'not a marker'
+    pack_fixture_module "$added" "$tree"
+
+    run_compose "$added"
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+}
+
+@test "source modules require a regular nonsymlink cumulative dpkg status marker with exact contents" {
+    tree="$TEST_ROOT/cumulative source"
+    db="$tree/var/lib/dpkg"
+    marker="$db/.minios-cumulative-status"
+    write_file "$db/status" 'legacy database'
+    write_file "$db/marker-target" 'minios-cumulative-status 1'
+
+    for contents in 'minios-cumulative-status 1' 'minios-cumulative-status 1\n\n' \
+                    'minios-cumulative-status 2\n' 'minios-cumulative-status 1\n\0'; do
+        printf '%b' "$contents" >"$marker"
+        pack_fixture_module "$SOURCE/00-core-amd64.sb" "$tree"
+        run_compose
+        [ "$status" -eq 2 ]
+        assert_output_contains 'invalid cumulative dpkg status marker'
+        [ ! -e "$STATE/build.args" ]
+        [ ! -e "$OUTPUT" ]
+    done
+
+    rm -- "$marker"
+    ln -s marker-target "$marker"
+    pack_fixture_module "$SOURCE/00-core-amd64.sb" "$tree"
+    run_compose
+    [ "$status" -eq 2 ]
+    assert_output_contains 'invalid cumulative dpkg status marker'
+    [ ! -e "$OUTPUT" ]
+
+    rm -- "$marker"
+    write_file "$marker/child" 'not a marker'
+    pack_fixture_module "$SOURCE/00-core-amd64.sb" "$tree"
+    run_compose
+    [ "$status" -eq 2 ]
+    assert_output_contains 'invalid cumulative dpkg status marker'
+    [ ! -e "$OUTPUT" ]
+}
+
+@test "an additional cumulative module needs its own regular status file" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    added="$TEST_ROOT/cumulative-add-on.sb"
+    tree="$TEST_ROOT/cumulative add-on"
+    db="$tree/var/lib/dpkg"
+    write_file "$db/.minios-cumulative-status" 'minios-cumulative-status 1'
+    write_file "$db/status-old" 'old database'
+
+    pack_fixture_module "$added" "$tree"
+    run_compose "$added"
+    [ "$status" -eq 3 ]
+    assert_output_contains 'Cumulative dpkg status marker requires a regular status file in the same module'
+    [ ! -e "$OUTPUT" ]
+
+    ln -s status-old "$db/status"
+    pack_fixture_module "$added" "$tree"
+    run_compose "$added"
+    [ "$status" -eq 3 ]
+    assert_output_contains 'Cumulative dpkg status marker requires a regular status file in the same module'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    rm -- "$db/status"
+    mkdir -- "$db/status"
+    pack_fixture_module "$added" "$tree"
+    run_compose "$added"
+    [ "$status" -eq 3 ]
+    assert_output_contains 'Cumulative dpkg status marker requires a regular status file in the same module'
+    [ ! -e "$OUTPUT" ]
+}
+
+@test "generated overlay and capture archives enforce cumulative dpkg status markers" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    real_mksquashfs=$(PATH="$SYSTEM_PATH" command -v mksquashfs)
+    cp -- "$real_mksquashfs" "$OVERLAY_MKS_STUB"
+    overlay="$TEST_ROOT/overlay"
+    write_file "$overlay/var/lib/dpkg/status" 'legacy overlay database'
+    write_file "$overlay/var/lib/dpkg/.minios-cumulative-status" 'malformed marker'
+
+    run_compose --overlay-directory "$overlay"
+
+    [ "$status" -eq 1 ]
+    assert_output_contains 'invalid cumulative dpkg status marker'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    SAVECHANGES_STUB_MODULE="$TEST_ROOT/capture fixture.sb"
+    pack_fixture_module "$SAVECHANGES_STUB_MODULE" "$overlay"
+    run_compose --capture-changes exact
+
+    [ "$status" -eq 1 ]
+    assert_output_contains 'invalid cumulative dpkg status marker'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    write_file "$overlay/var/lib/dpkg/.minios-cumulative-status" 'minios-cumulative-status 1'
+    pack_fixture_module "$SAVECHANGES_STUB_MODULE" "$overlay"
+    run_compose --overlay-directory "$overlay" --capture-changes exact
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+}
+
+@test "mixed package state in an included source module is rejected" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    make_dpkg_module "$SOURCE/modules/mixed.sb" mixed
+
+    run_compose
+
+    [ "$status" -eq 2 ]
+    assert_output_contains 'Image modules mix monolithic dpkg status and status.d'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    run_compose --exclude '^modules/mixed\.sb$'
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+}
+
+@test "format 1 source rejects a legacy additional module" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" format1
+    added="$TEST_ROOT/added.sb"
+    make_dpkg_module "$added" legacy
+
+    run_compose "$added"
+
+    [ "$status" -eq 3 ]
+    assert_output_contains 'Image modules mix monolithic dpkg status and status.d'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+}
+
+@test "additional archives must contain valid format 1 package metadata before ISO writing" {
+    [[ -x /usr/bin/minios-dpkg-state ]] || skip 'minios-dpkg-state is not installed'
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" format1
+    added="$TEST_ROOT/invalid-package-state.sb"
+    make_dpkg_module "$added" format1 'minios-dpkg-state 99'
+
+    run_compose "$added"
+
+    [ "$status" -eq 3 ]
+    assert_output_contains 'unsupported module status format'
+    assert_output_contains "Module contains invalid format-1 dpkg state: $added"
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    record_dir="$TEST_ROOT/module fixture format1/var/lib/dpkg/status.d/records"
+    record="$record_dir/$(printf '%064d' 0)"
+    write_file "$record" \
+        $'Package: added-test\nStatus: install ok installed\nArchitecture: all\nVersion: 1\nDescription: Fixture'
+    make_dpkg_module "$added" format1
+
+    run_compose "$added"
+
+    [ "$status" -eq 3 ]
+    assert_output_contains 'record filename does not match identity'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    record_digest=$(printf 'added-test:all' | sha256sum)
+    mv -- "$record" "$record_dir/${record_digest%% *}"
+    make_dpkg_module "$added" format1
+    run_compose --capture-changes exact "$added"
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+}
+
+@test "format 1 overlays still require valid decomposed dpkg state" {
+    [[ -x /usr/bin/minios-dpkg-state ]] || skip 'minios-dpkg-state is not installed'
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" format1
+    overlay="$TEST_ROOT/format 1 overlay"
+    mkdir -p "$overlay/var/lib/dpkg/status.d/"{records,removed}
+    write_file "$overlay/var/lib/dpkg/status.d/format" 'invalid metadata'
+
+    run_compose --overlay-directory "$overlay"
+
+    [ "$status" -eq 1 ]
+    assert_output_contains 'Image overlay contains invalid module dpkg state'
+    [ ! -e "$OUTPUT" ]
+
+    write_file "$overlay/var/lib/dpkg/status.d/format" 'minios-dpkg-state 1'
+    run_compose --overlay-directory "$overlay"
+
+    [ "$status" -eq 0 ]
+    [ -s "$OUTPUT" ]
+}
+
+@test "legacy source rejects a format 1 overlay and captured module" {
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    overlay="$TEST_ROOT/format 1 overlay"
+    write_file "$overlay/var/lib/dpkg/status.d/format" 'minios-dpkg-state 1'
+
+    run_compose --overlay-directory "$overlay"
+
+    [ "$status" -eq 1 ]
+    assert_output_contains 'Image overlay status.d is incompatible with monolithic dpkg status'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+
+    SAVECHANGES_STUB_MODULE="$TEST_ROOT/capture fixture.sb"
+    make_dpkg_module "$SAVECHANGES_STUB_MODULE" format1
+    run_compose --capture-changes exact
+
+    [ "$status" -eq 1 ]
+    assert_output_contains 'Image modules mix monolithic dpkg status and status.d'
+    [ ! -e "$STATE/build.args" ]
+    [ ! -e "$OUTPUT" ]
+}
+
 @test "overlay plus session capture receives consecutive last-load module orders" {
     overlay="$TEST_ROOT/combined overlay"
     mkdir -p "$overlay/etc"
@@ -1592,7 +1859,7 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
     done
 }
 
-@test "real savechanges and SquashFS tools flow through capture report and extraction" {
+@test "real savechanges retains legacy package state through capture report and extraction" {
     real_mksquashfs=$(PATH="$SYSTEM_PATH" command -v mksquashfs) ||
         skip 'mksquashfs is not installed'
     real_unsquashfs=$(PATH="$SYSTEM_PATH" command -v unsquashfs) ||
@@ -1602,6 +1869,12 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
     changes="$TEST_ROOT/real writable changes"
     mkdir -p "$capture_tools" "$capture_source/bin" "$capture_source/lib" \
         "$capture_source/tests"
+    make_dpkg_module "$SOURCE/00-core-amd64.sb" legacy
+    bundles="$TEST_ROOT/bundles"
+    mkdir -p "$bundles/01-kernel-amd64.sb"
+    cp -a -- "$TEST_ROOT/module fixture legacy" "$bundles/00-core-amd64.sb"
+    write_file "$changes/var/lib/dpkg/status" \
+        $'Package: legacy-test\nStatus: install ok installed\nArchitecture: all\nVersion: 2\nDescription: Fixture'
     write_file "$changes/etc/default/integrated-value" integrated-capture
     CAPTURE_STUB="$capture_source/bin/savechanges"
     real_savechanges="${COMPOSE_REAL_SAVECHANGES:-}"
@@ -1612,7 +1885,8 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
         real_savechanges="$BATS_TEST_DIRNAME/../../../minios-tools/bin/savechanges"
     [ -f "$real_savechanges" ] || skip 'savechanges is not available'
     cp -- "$real_savechanges" "$CAPTURE_STUB"
-    for library in minios_savechanges_engine.py minios_live_paths.py; do
+    for library in minios_savechanges_engine.py minios_live_paths.py \
+                   minios_data_path.py minios_package_state.py; do
         source_library="${real_savechanges%/*}/../lib/$library"
         if [[ -f $source_library ]]; then
             cp -- "$source_library" "$capture_source/lib/$library"
@@ -1626,8 +1900,9 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
     capture_cmdline="$TEST_ROOT/real capture cmdline"
     capture_boot_id="$TEST_ROOT/real capture boot-id"
     escaped_changes=${changes// /\\040}
-    printf '24 1 0:1 / / rw - overlay overlay rw,lowerdir=/lower/01-kernel-amd64.sb:/lower/00-core-amd64.sb,upperdir=%s,workdir=/work\n' \
-        "$escaped_changes" >"$capture_mountinfo"
+    escaped_bundles=${bundles// /\\040}
+    printf '24 1 0:1 / / rw - overlay overlay rw,lowerdir=%s/01-kernel-amd64.sb:%s/00-core-amd64.sb,upperdir=%s,workdir=/work\n' \
+        "$escaped_bundles" "$escaped_bundles" "$escaped_changes" >"$capture_mountinfo"
     printf '%s\n' 'BOOT_IMAGE=/minios/boot/vmlinuz union=aufs' >"$capture_cmdline"
     printf '%s\n' '11111111-2222-3333-4444-555555555555' >"$capture_boot_id"
 
@@ -1647,6 +1922,8 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
     run "$real_unsquashfs" -d "$extracted" "$STATE/session-capture.sb"
     [ "$status" -eq 0 ]
     [ "$(<"$extracted/etc/default/integrated-value")" = integrated-capture ]
+    cmp -- "$changes/var/lib/dpkg/status" "$extracted/var/lib/dpkg/status"
+    [ ! -e "$extracted/var/lib/dpkg/status.d" ]
 }
 
 @test "real mksquashfs conditionally creates a readable rootless image overlay" {
@@ -1848,6 +2125,21 @@ assert report["module"]["target"] == "minios/101-session-changes.sb"
     [ "$(readlink "$extracted/plain-link")" = plain ]
     [ "$(stat -c '%Y' "$extracted/executable")" = 1700000000 ]
     [ "$(stat -c '%Y' "$extracted/plain")" = 1700000000 ]
+}
+
+@test "real ISO preserves both legacy UEFI boot images" {
+    prepare_real_iso_fixture
+    mv "$SOURCE/boot/grub/efi.img" "$SOURCE/boot/grub/efi64.img"
+    cp "$SOURCE/boot/grub/efi64.img" "$SOURCE/boot/grub/efi32.img"
+
+    run env TMPDIR="$TEMP_ROOT" "$COMPOSE" --source "$SOURCE" \
+        --config "$CONFIG" --name "$OUTPUT"
+
+    [ "$status" -eq 0 ]
+    run "$REAL_XORRISO" -no_rc -indev "$OUTPUT" -report_el_torito plain -end
+    [ "$status" -eq 0 ]
+    [[ $output == *' /minios/boot/grub/efi64.img'* ]]
+    [[ $output == *' /minios/boot/grub/efi32.img'* ]]
 }
 
 @test "real xorriso preserves the MiniOS chainloader while transforming authoritative GRUB" {

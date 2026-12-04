@@ -248,9 +248,18 @@ fi
 
 if contains_arg -report_el_torito "$@"; then
     label=$(<"$state/label")
+    printf '%s\n' 'El Torito boot img :   1  BIOS  y   none'
+    mapfile -d '' -t build_args <"$state/build.args"
+    image_index=2
+    for arg_index in "${!build_args[@]}"; do
+        if [[ ${build_args[$arg_index]} == -e ]]; then
+            printf 'El Torito boot img :   %s  UEFI  y   none\n' "$image_index"
+            printf 'El Torito img path :   %s  /%s\n' \
+                "$image_index" "${build_args[$((arg_index + 1))]}"
+            image_index=$((image_index + 1))
+        fi
+    done
     printf '%s\n' \
-        'El Torito boot img :   1  BIOS  y   none' \
-        'El Torito boot img :   2  UEFI  y   none' \
         'System area summary: MBR isohybrid' \
         "Volume Id    : $label"
     exit 0

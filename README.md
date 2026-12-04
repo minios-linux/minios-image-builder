@@ -16,10 +16,12 @@ put the content tree at `/minios`.
 
 ## Workflow
 
-Customization overlays that contain dpkg metadata must use the decomposed
-module layout prepared with `minios-dpkg-state pack`. A monolithic module
-status is not accepted. Package-bearing modules from previous MiniOS builds
-are not supported; use module inputs matching the current build.
+MiniOS 5 sources retain both UEFI boot images and support modules with
+monolithic dpkg status files. Newer sources use decomposed `status.d` package
+state. The included source modules, added modules, overlay and session capture
+must agree on the package-state format; data-only modules work with either.
+`minios-dpkg-state` is required when the image contains `status.d` metadata.
+Prepare a format-1 overlay with `minios-dpkg-state pack`.
 
 1. **Source** selects and fingerprints the current session, a MiniOS ISO file, or an optical disc without blocking the GTK main loop.
 2. **Content** shows every source module, keeps required core and kernel modules locked, and leaves active external modules opt-in.

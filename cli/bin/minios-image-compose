@@ -4,7 +4,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.3"
+VERSION="1.6.0"
 SYSTEMNAME="MiniOS"
 export TEXTDOMAIN="minios-image-compose"
 
@@ -84,6 +84,7 @@ declare -a GRAFT_DESTINATIONS=()
 declare -a GRAFT_POINTS=()
 declare -a REQUIRED_ISO_PATHS=()
 declare -a SOURCE_MODULE_PATHS=()
+declare -a PACKAGE_STATE_MODULES=()
 declare -a CAPTURE_BASE_MODULE_INPUTS=()
 declare -a CAPTURE_BASE_MODULE_PATHS=()
 declare -a SOURCE_SYMLINK_DESTINATIONS=()
@@ -97,6 +98,8 @@ declare -A GRAFT_PRESENT=()
 declare -A REQUIRED_ISO_PRESENT=()
 declare -A MODULE_DESTINATION_FOLDS=()
 declare -A MODULE_BASENAME_FOLDS=()
+declare -A PACKAGE_STATE_MODULE_STATUS=()
+declare -A FORMAT1_MODULE_PRESENT=()
 
 help() {
     printf '%s: %s [OPTIONS]... [MODULE.SB]...\n' "$(gettext "Usage")" "$PROGRAM_NAME"
@@ -724,7 +727,7 @@ if [[ $VOLUME_LABEL == *[!A-Z0-9_]* ]]; then
     warning "$(gettext "The volume label is accepted by xorriso but is outside the strict ISO 9660 A-Z, 0-9, underscore set")"
 fi
 
-for required_tool in xorriso unsquashfs mktemp find realpath readlink stat grep dd awk sed gettext date chmod mkdir rm ln cp sleep wc; do
+for required_tool in xorriso unsquashfs mktemp find realpath readlink stat grep dd awk sed gettext date chmod mkdir rm ln cp cmp sleep wc; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
         die 1 "$(gettext "Required command not found:") $required_tool"
     fi
@@ -1191,7 +1194,6 @@ grub-only)
     REQUIRED_BOOT_RELATIVE=(
         "boot/grub/i386-pc/eltorito.img"
         "boot/grub/i386-pc/boot_hybrid.img"
-        "boot/grub/efi.img"
         "boot/grub/grub.cfg"
     )
     ;;
@@ -1200,7 +1202,6 @@ syslinux-native)
         "boot/syslinux/isolinux.bin"
         "boot/syslinux/isohdpfx.bin"
         "boot/syslinux/syslinux.cfg"
-        "boot/grub/efi.img"
     )
     ;;
 syslinux-grub)
@@ -1208,13 +1209,20 @@ syslinux-grub)
         "boot/syslinux/isolinux.bin"
         "boot/syslinux/isohdpfx.bin"
         "boot/syslinux/syslinux.cfg"
-        "boot/grub/efi.img"
         "boot/grub/grub.cfg"
         "boot/grub/i386-pc/lnxboot.img"
         "boot/grub/i386-pc/core.img"
     )
     ;;
 esac
+
+UEFI_BOOT_RELATIVE=(boot/grub/efi.img)
+if [[ ! -e $MINIOS/boot/grub/efi.img && ! -L $MINIOS/boot/grub/efi.img &&
+      ( -e $MINIOS/boot/grub/efi64.img || -L $MINIOS/boot/grub/efi64.img ||
+        -e $MINIOS/boot/grub/efi32.img || -L $MINIOS/boot/grub/efi32.img ) ]]; then
+    UEFI_BOOT_RELATIVE=(boot/grub/efi64.img boot/grub/efi32.img)
+fi
+REQUIRED_BOOT_RELATIVE+=("${UEFI_BOOT_RELATIVE[@]}")
 
 matches_user_exclusion() {
     local relative_path=$1
@@ -1333,6 +1341,101 @@ is_source_module() {
         return 0
     fi
     return 1
+}
+
+register_module_package_state() {
+    local module=$1
+    local status=$2
+    local db=var/lib/dpkg
+    local listing=$TEMP_DIR/module-package-state.list
+
+    # Inspect the archive itself. Data-only modules are compatible with either
+    # chain, regardless of their filename or the version of the running system.
+    if ! run_command_to_file "$listing" unsquashfs -l -processors 1 "$module" \
+        "$db/status" "$db/status-old" "$db/.wh.status" "$db/.wh.status-old" \
+        "$db/status.d" "$db/.wh.status.d"; then
+        die "$status" "$(gettext "Cannot inspect module dpkg state:") $module"
+    fi
+    if grep -Fqx -e "squashfs-root/$db/status" -e "squashfs-root/$db/status-old" \
+            -e "squashfs-root/$db/.wh.status" -e "squashfs-root/$db/.wh.status-old" "$listing"; then
+        legacy_package_module=${legacy_package_module:-$module}
+    fi
+    if grep -Fqx -e "squashfs-root/$db/status.d" -e "squashfs-root/$db/.wh.status.d" "$listing"; then
+        format1_package_module=${format1_package_module:-$module}
+    fi
+    if [[ -n $legacy_package_module && -n $format1_package_module ]]; then
+        die "$status" "$(gettext "Image modules mix monolithic dpkg status and status.d:") $legacy_package_module, $format1_package_module"
+    fi
+    if grep -Fqx "squashfs-root/$db/.wh.status.d" "$listing"; then
+        die "$status" "$(gettext "Module contains a whiteout for format-1 dpkg state:") $module"
+    fi
+    if grep -Fqx "squashfs-root/$db/status.d" "$listing"; then
+        FORMAT1_MODULE_PRESENT["$module"]=1
+    fi
+    PACKAGE_STATE_MODULES+=("$module")
+    PACKAGE_STATE_MODULE_STATUS["$module"]=$status
+}
+
+validate_archive_cumulative_status() {
+    local archive=$1
+    local module=$2
+    local status=$3
+    local db=var/lib/dpkg
+    local marker=$db/.minios-cumulative-status
+    local listing=$TEMP_DIR/module-cumulative-status.list
+    local tree=$TEMP_DIR/module-cumulative-status
+
+    if ! run_command_to_file "$listing" unsquashfs -l -processors 1 "$archive" "$marker" "$db/status"; then
+        die "$status" "$(gettext "Cannot inspect module dpkg state:") $module"
+    fi
+    grep -Fqx "squashfs-root/$marker" "$listing" || return 0
+
+    # Older unsquashfs versions recurse into selected directories. Reject
+    # nonempty directories at either path before extracting any entries.
+    if grep -Fq "squashfs-root/$marker/" "$listing"; then
+        die "$status" "$(gettext "Module contains an invalid cumulative dpkg status marker:") $module"
+    fi
+    if grep -Fq "squashfs-root/$db/status/" "$listing"; then
+        die "$status" "$(gettext "Cumulative dpkg status marker requires a regular status file in the same module:") $module"
+    fi
+    if ! run_command unsquashfs -no-xattrs -processors 1 \
+        -d "$tree" "$archive" "$marker" "$db/status" ||
+       [[ -L $tree/var || -L $tree/var/lib || -L $tree/$db ||
+          ! -f $tree/$marker || -L $tree/$marker ]] ||
+       ! cmp -s -- "$tree/$marker" <(printf '%s\n' 'minios-cumulative-status 1'); then
+        die "$status" "$(gettext "Module contains an invalid cumulative dpkg status marker:") $module"
+    fi
+    if [[ ! -f $tree/$db/status || -L $tree/$db/status ]]; then
+        die "$status" "$(gettext "Cumulative dpkg status marker requires a regular status file in the same module:") $module"
+    fi
+    rm -rf -- "$tree" ||
+        die "$status" "$(gettext "Cannot release module dpkg state workspace:") $module"
+}
+
+validate_archive_package_state() {
+    local archive=$1
+    local module=$2
+    local status=$3
+    local db=var/lib/dpkg
+    local tree=$TEMP_DIR/module-dpkg-state
+    local specials=$TEMP_DIR/module-dpkg-state-specials
+    local validator
+
+    validator=$(trusted_executable /usr/bin/minios-dpkg-state) ||
+        die "$status" "$(gettext "Validating format-1 module dpkg state requires minios-dpkg-state; install that package and retry:") $module"
+    # Do not unpack the module payload or restore archive xattrs. Only the
+    # package-state subtree and related dpkg transaction metadata are needed.
+    if ! run_command unsquashfs -no-xattrs -processors 1 -d "$tree" "$archive" \
+        "$db/status.d" "$db/updates" "$db/.minios-build" "$db/.minios-merge"; then
+        die "$status" "$(gettext "Cannot extract module dpkg state:") $module"
+    fi
+    if ! run_command_to_file "$specials" find "$tree" ! \( -type d -o -type f \) -print -quit ||
+       [[ -s $specials || ! -d $tree/$db/status.d ]] ||
+       ! run_command "$validator" validate "$tree"; then
+        die "$status" "$(gettext "Module contains invalid format-1 dpkg state:") $module"
+    fi
+    rm -rf -- "$tree" ||
+        die "$status" "$(gettext "Cannot release module dpkg state workspace:") $module"
 }
 
 validate_source_symlink() {
@@ -1681,6 +1784,16 @@ if ! run_isolated_python record-inputs "$original_input_list" "$input_records" \
     die 2 "$(gettext "Cannot record original build input identities and digests")"
 fi
 
+legacy_package_module=""
+format1_package_module=""
+for source_module in "${SOURCE_MODULE_PATHS[@]}"; do
+    register_module_package_state "$source_module" 2
+done
+legacy_source_package_module=$legacy_package_module
+for module_path in "${MODULES[@]}"; do
+    register_module_package_state "$module_path" 3
+done
+
 source_module_fingerprint=""
 if [[ -n $CAPTURE_CHANGES ]]; then
     source_module_fingerprint_file=$TEMP_DIR/source-module-fingerprint
@@ -1818,12 +1931,17 @@ if [[ $OVERLAY_DIRECTORY_SET == true ]]; then
     overlay_input_fingerprint=${overlay_values[0]}
     overlay_entry_count=${overlay_values[1]}
     overlay_module=$TEMP_DIR/$overlay_basename
-    if [[ -e $overlay_snapshot/var/lib/dpkg/status || -L $overlay_snapshot/var/lib/dpkg/status ]]; then
-        die 1 "Monolithic module status is not supported; prepare the overlay with minios-dpkg-state pack first."
+    if [[ -z $legacy_source_package_module &&
+          ( -e $overlay_snapshot/var/lib/dpkg/status || -L $overlay_snapshot/var/lib/dpkg/status ) ]]; then
+        die 1 "$(gettext "Monolithic module status is not supported for this source; prepare the overlay with minios-dpkg-state pack first.")"
     fi
     if [[ -e $overlay_snapshot/var/lib/dpkg/status.d || -L $overlay_snapshot/var/lib/dpkg/status.d ]]; then
-        /usr/bin/minios-dpkg-state validate "$overlay_snapshot" ||
-            die 1 "Image overlay contains invalid module dpkg state; prepare it with minios-dpkg-state pack first."
+        [[ -z $legacy_package_module ]] ||
+            die 1 "$(gettext "Image overlay status.d is incompatible with monolithic dpkg status in:") $legacy_package_module"
+        dpkg_state_bin=$(trusted_executable /usr/bin/minios-dpkg-state) ||
+            die 1 "$(gettext "Format-1 dpkg state in the image overlay requires minios-dpkg-state; install that package and retry.")"
+        "$dpkg_state_bin" validate "$overlay_snapshot" ||
+            die 1 "$(gettext "Image overlay contains invalid module dpkg state; prepare it with minios-dpkg-state pack first.")"
     fi
     if ! run_command "$MKSQUASHFS_BIN" "$overlay_snapshot" "$overlay_module" \
         -comp zstd -b 1024K -always-use-fragments -noappend -all-root; then
@@ -1834,6 +1952,7 @@ if [[ $OVERLAY_DIRECTORY_SET == true ]]; then
     if ! run_command unsquashfs -s "$overlay_module"; then
         die 1 "$(gettext "Image overlay module is not valid SquashFS")"
     fi
+    register_module_package_state "$overlay_module" 1
     overlay_verify_tree=$TEMP_DIR/image-overlay-generated-tree
     if ! run_command unsquashfs -d "$overlay_verify_tree" "$overlay_module" ||
        ! run_isolated_python verify-overlay-tree "$overlay_metadata" "$overlay_verify_tree"; then
@@ -1918,6 +2037,7 @@ if [[ -n $CAPTURE_CHANGES ]]; then
     if ! run_command_to_file "$capture_listing" unsquashfs -ll "$capture_module" || [[ ! -s $capture_listing ]]; then
         die 1 "$(gettext "Captured session module failed full SquashFS listing verification")"
     fi
+    register_module_package_state "$capture_module" 1
 
     capture_report=$TEMP_DIR/session-capture.json
     report_values_file=$TEMP_DIR/capture-report-values
@@ -2454,6 +2574,22 @@ for destination in "${GRAFT_DESTINATIONS[@]}"; do
     GRAFT_POINTS+=("$escaped_destination=$escaped_source")
 done
 
+for module_path in "${PACKAGE_STATE_MODULES[@]}"; do
+    # Source symlinks are grafted as links. Validate their recorded target
+    # instead of resolving a link copied into an unrelated snapshot directory.
+    module_input=$module_path
+    if [[ -L $module_path ]]; then
+        module_input=$(realpath -e -- "$module_path") ||
+            die 2 "$(gettext "Cannot resolve source module for dpkg state validation:") $module_path"
+    fi
+    module_input=${INPUT_SNAPSHOTS[$module_input]:-$module_input}
+    module_status=${PACKAGE_STATE_MODULE_STATUS[$module_path]}
+    validate_archive_cumulative_status "$module_input" "$module_path" "$module_status"
+    if [[ -n ${FORMAT1_MODULE_PRESENT[$module_path]:-} ]]; then
+        validate_archive_package_state "$module_input" "$module_path" "$module_status"
+    fi
+done
+
 final_external_inputs=$original_input_list
 if ! run_isolated_python verify-inputs "$input_records" "$final_external_inputs"; then
     die 2 "$(gettext "A source, configuration, manifest, or module input changed before ISO creation")"
@@ -2470,6 +2606,11 @@ if [[ -n $embedded_manifest_source ]]; then
     manifest_digest=${manifest_hash_values[1]}
 fi
 
+UEFI_BOOT_ARGS=()
+for efi_image in "${UEFI_BOOT_RELATIVE[@]}"; do
+    UEFI_BOOT_ARGS+=(-eltorito-alt-boot -e "minios/$efi_image" -no-emul-boot)
+done
+
 XORRISO_ARGS=(
     -no_rc
     -as mkisofs
@@ -2482,9 +2623,7 @@ XORRISO_ARGS=(
     -no-emul-boot
     -boot-load-size 4
     -boot-info-table
-    -eltorito-alt-boot
-    -e minios/boot/grub/efi.img
-    -no-emul-boot
+    "${UEFI_BOOT_ARGS[@]}"
     --isohybrid-mbr "$BIOS_MBR_IMG"
     -append_partition 2 0x83 "$persistence_image"
     -partition_cyl_align on
@@ -2514,10 +2653,21 @@ if ! run_command_to_file "$report_file" xorriso -no_rc -indev "$ISO_BUILD_PATH" 
     die 1 "$(gettext "Failed to read ISO boot and volume reports")"
 fi
 if ! grep -Eq '^El Torito boot img.*BIOS[[:space:]]+y' "$report_file" ||
-   ! grep -Eq '^El Torito boot img.*UEFI[[:space:]]+y' "$report_file" ||
    ! grep -Eq '^System area summary:' "$report_file"; then
     die 1 "$(gettext "ISO boot reports do not describe bootable BIOS, UEFI, and system-area data")"
 fi
+for efi_image in "${UEFI_BOOT_RELATIVE[@]}"; do
+    if ! awk -v path="/minios/$efi_image" '
+        /^El Torito boot img / && $7 == "UEFI" && $8 == "y" { bootable[$6] = 1 }
+        /^El Torito img path / && $7 == path { image[$6] = 1 }
+        END {
+            for (entry in image)
+                if (entry in bootable) exit 0
+            exit 1
+        }' "$report_file"; then
+        die 1 "$(gettext "ISO boot report lacks a bootable UEFI image:") $efi_image"
+    fi
+done
 if ! grep -Fqx "Volume Id    : $VOLUME_LABEL" "$report_file"; then
     die 1 "$(gettext "ISO volume label does not match the requested label")"
 fi

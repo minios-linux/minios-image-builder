@@ -206,6 +206,33 @@ def _warning_codes(result):
     return set(item.code for item in result.warnings)
 
 
+@pytest.mark.parametrize('layout, targets', [
+    ('split', ('efi64.img', 'efi32.img')),
+    ('combined', ('efi.img',)),
+    ('incomplete', None),
+])
+def test_preflight_supports_legacy_split_uefi_images(tmp_path, layout, targets):
+    root, source, mounts, sys_block, release, _ = _make_source(tmp_path)
+    grub = source / 'boot' / 'grub'
+    _write(grub / 'efi64.img')
+    if layout != 'incomplete':
+        _write(grub / 'efi32.img')
+    if layout != 'combined':
+        (grub / 'efi.img').unlink()
+    info = backend.discover_running_source(
+        roots=(('livekit', str(root)),), mounts_path=str(mounts),
+        sys_block_root=str(sys_block), runtime_release_path=str(release))
+    project = _project(info, tmp_path / 'out.iso', tmp_path)
+    plan = _plan(project, info, _config(tmp_path))
+
+    if targets is None:
+        assert 'required_boot_file_missing' in _error_codes(plan)
+    else:
+        assert plan.buildable, plan.errors
+        assert list(plan.manifest['expected_iso']['uefi_targets']) == [
+            'minios/boot/grub/' + name for name in targets]
+
+
 def _force_scratch_job(monkeypatch, output_directory):
     real_probe = backend._probe_private_workspace
     expected = os.path.realpath(str(output_directory))

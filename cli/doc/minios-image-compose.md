@@ -16,6 +16,8 @@ Input identities, modes, mtimes, and SHA256 digests are recorded before the buil
 
 Positional modules must be readable, non-symlink regular files with portable **.sb** basenames and valid SquashFS superblocks. Names beginning with two digits and a hyphen are placed at the MiniOS top level; other added modules are placed below **minios/modules/**. Destination collisions and duplicate case-folded basenames are rejected across source top-level modules, **modules/**, positional modules, image overlays, and session captures because the runtime flattens those layers by basename.
 
+Included modules must agree on how they store dpkg package state. MiniOS 5 uses the complete **var/lib/dpkg/status** file; newer bases use **var/lib/dpkg/status.d/** deltas. Modules without package state work with either. The composer checks the actual modules that will be included, including an optional overlay or session capture. A monolithic overlay requires a source with monolithic package state. If an included module contains **status.d/**, the composer extracts only its dpkg metadata and validates it with **minios-dpkg-state** before writing the ISO. Use **minios-dpkg-state pack** to prepare a format-1 overlay.
+
 ISO preparation, writing, verification, and publication run with the caller's EUID. For optional session capture, a non-root invocation runs only trusted **/usr/bin/savechanges** through trusted **/usr/bin/pkexec**; it does not elevate **minios-image-compose**, **xorriso**, or later phases. A private cancellation marker in the mode 0700 build directory lets the unprivileged parent request root-side process-group cleanup even when direct signals fail with EPERM. Callers should invoke **minios-image-compose** normally rather than prefixing the complete command with **pkexec**.
 
 Image customization is limited to boot configuration, boot artwork, and one declarative filesystem overlay. It never chroots, installs packages, executes project scripts, or modifies the source tree. Effective boot configs and overlay files are copied into private storage through no-follow descriptors before tools consume them. Only the optional running-session capture can cross the pkexec boundary.
@@ -97,7 +99,7 @@ The tool automatically detects and supports three bootloader configurations:
 **syslinux-native**
 : Uses SYSLINUX natively without GRUB components. Detected when only SYSLINUX files are present.
 
-The bootloader type is automatically detected based on the boot files present in the source MiniOS system.
+The bootloader type is automatically detected based on the boot files present in the source MiniOS system. The El Torito catalog uses the combined **boot/grub/efi.img** when present. MiniOS 5 sources with **boot/grub/efi64.img** and **boot/grub/efi32.img** retain both UEFI boot entries.
 
 # MENU TYPES
 

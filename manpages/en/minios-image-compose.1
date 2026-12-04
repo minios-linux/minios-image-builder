@@ -14,6 +14,7 @@ modules
 [\f[B]\[en]capture\-compression\f[R] \f[I]TYPE\f[R]]
 [\f[B]\[en]boot\-timeout\f[R] \f[I]SECONDS\f[R]]
 [\f[B]\[en]default\-boot\f[R] \f[I]MODE\f[R]]
+[\f[B]\[en]boot\-menu\-json\f[R] \f[I]JSON\f[R]]
 [\f[B]\[en]kernel\-args\f[R] \f[I]TEXT\f[R]]
 [\f[B]\[en]boot\-background\f[R] \f[I]PNG\f[R]]
 [\f[B]\[en]overlay\-directory\f[R] \f[I]DIR\f[R]] [\f[B]\[en]menu\f[R]
@@ -51,6 +52,18 @@ Destination collisions and duplicate case\-folded basenames are rejected
 across source top\-level modules, \f[B]modules/\f[R], positional
 modules, image overlays, and session captures because the runtime
 flattens those layers by basename.
+.PP
+Included modules must agree on how they store dpkg package state.
+MiniOS 5 uses the complete \f[B]var/lib/dpkg/status\f[R] file; newer
+bases use \f[B]var/lib/dpkg/status.d/\f[R] deltas.
+Modules without package state work with either.
+The composer checks the actual modules that will be included, including
+an optional overlay or session capture.
+A monolithic overlay requires a source with monolithic package state.
+If an included module contains \f[B]status.d/\f[R], the composer
+extracts only its dpkg metadata and validates it with
+\f[B]minios\-dpkg\-state\f[R] before writing the ISO.
+Use \f[B]minios\-dpkg\-state pack\f[R] to prepare a format\-1 overlay.
 .PP
 ISO preparation, writing, verification, and publication run with the
 caller\[cq]s EUID.
@@ -159,7 +172,8 @@ because GRUB is authoritative after its fixed immediate handoff.
 .TP 4
 \f[B]\[en]default\-boot\f[R] \f[I]MODE\f[R]
 Select \f[B]resume\f[R], \f[B]new\f[R], \f[B]choose\f[R],
-\f[B]fresh\f[R], or \f[B]toram\f[R] as the default MiniOS session.
+\f[B]fresh\f[R], or \f[B]toram\f[R] as the default MiniOS session while
+preserving the source menu.
 GRUB entries are identified by the MiniOS semantic classes
 \f[B]resume\f[R], \f[B]new\f[R], \f[B]switch\f[R], \f[B]live\f[R], and
 \f[B]ram\f[R], with kernel session arguments used as a consistency check
@@ -176,6 +190,33 @@ The exact MiniOS \f[CR]LINUX /minios/boot/grub/i386\-pc/lnxboot.img\f[R]
 and \f[CR]INITRD /minios/boot/grub/i386\-pc/core.img\f[R] chain
 delegates session semantics to the reachable GRUB graph; malformed or
 mixed chainloader/native layouts are rejected.
+This option cannot be combined with \f[B]\[en]boot\-menu\-json\f[R],
+because a constructed menu carries its own default entry.
+.TP 4
+\f[B]\[en]boot\-menu\-json\f[R] \f[I]JSON\f[R]
+Construct a MiniOS session menu with 1 to 32 entries.
+Each array element has exactly six fields: \f[B]id\f[R] (a unique safe
+internal identifier), \f[B]base_mode\f[R] (\f[B]resume\f[R],
+\f[B]new\f[R], \f[B]choose\f[R], \f[B]fresh\f[R], or \f[B]toram\f[R]),
+boolean \f[B]enabled\f[R], boolean \f[B]default\f[R], nullable
+\f[B]title\f[R], and string \f[B]kernel_args\f[R].
+Exactly one entry is the enabled default.
+Entries may reuse the same \f[B]base_mode\f[R], so frontends can create
+variants such as a normal fresh boot and a second fresh boot with
+\f[CR]nomodeset\f[R], or several persistence/RAM profiles.
+The base mode supplies the trusted kernel/initramfs stanza and MiniOS
+session selector; \f[B]kernel_args\f[R] is validated with the same
+bootloader\-safe grammar as \f[B]\[en]kernel\-args\f[R] and is appended
+only to that entry after the base selector and global arguments.
+An empty title preserves the source/template title when available.
+ASCII custom titles are portable in \f[B]multilang\f[R] mode;
+single\-language native SYSLINUX also accepts characters representable
+by its menu encoding (CP866 for \f[CR]ru_RU\f[R], ISO\-8859\-1 for the
+other currently supported native menus).
+GRUB/SYSLINUX semantics are generated from \f[B]base_mode\f[R], never
+inferred from the visible title.
+\f[B]\[en]boot\-menu\-json\f[R] cannot be combined with
+\f[B]\[en]default\-boot\f[R].
 .TP 4
 \f[B]\[en]kernel\-args\f[R] \f[I]TEXT\f[R]
 Append \f[I]TEXT\f[R] unchanged to every actual GRUB \f[B]linux\f[R],
@@ -268,6 +309,10 @@ Detected when only SYSLINUX files are present.
 .PP
 The bootloader type is automatically detected based on the boot files
 present in the source MiniOS system.
+The El Torito catalog uses the combined \f[B]boot/grub/efi.img\f[R] when
+present.
+MiniOS 5 sources with \f[B]boot/grub/efi64.img\f[R] and
+\f[B]boot/grub/efi32.img\f[R] retain both UEFI boot entries.
 .SH MENU TYPES
 .TP 4
 \f[B]multilang\f[R] (default)
@@ -316,6 +361,14 @@ default, and additional safe kernel arguments:
 .EX
 minios\-image\-compose \-\-boot\-timeout 5 \-\-default\-boot fresh \[rs]
     \-\-kernel\-args \[aq]audit=1 mitigations=auto\[aq] \-\-name ./custom\-boot.iso
+.EE
+.PP
+Create a menu with a normal boot and a separate safe\-graphics variant:
+.IP
+.EX
+minios\-image\-compose \-\-menu en_US \[rs]
+    \-\-boot\-menu\-json \[aq][{\[dq]id\[dq]:\[dq]normal\[dq],\[dq]base_mode\[dq]:\[dq]fresh\[dq],\[dq]enabled\[dq]:true,\[dq]default\[dq]:true,\[dq]title\[dq]:\[dq]Normal boot\[dq],\[dq]kernel_args\[dq]:\[dq]\[dq]},{\[dq]id\[dq]:\[dq]safe\-graphics\[dq],\[dq]base_mode\[dq]:\[dq]fresh\[dq],\[dq]enabled\[dq]:true,\[dq]default\[dq]:false,\[dq]title\[dq]:\[dq]Safe graphics\[dq],\[dq]kernel_args\[dq]:\[dq]nomodeset\[dq]}]\[aq] \[rs]
+    \-\-name ./custom\-menu.iso
 .EE
 .PP
 Add a project filesystem overlay and boot artwork without changing the

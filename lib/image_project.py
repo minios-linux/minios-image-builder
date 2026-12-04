@@ -2521,6 +2521,16 @@ def _boot_inventory(source_path):
     }
 
 
+def _uefi_boot_relative(boot_path):
+    combined = 'grub/efi.img'
+    split = ('grub/efi64.img', 'grub/efi32.img')
+    if (not os.path.lexists(os.path.join(boot_path, combined)) and
+            any(os.path.lexists(os.path.join(boot_path, path))
+                for path in split)):
+        return split
+    return (combined,)
+
+
 def required_source_boot_files(source_path, bootloader=None):
     if bootloader is None:
         bootloader = _boot_inventory(source_path)['bootloader']
@@ -2529,22 +2539,23 @@ def required_source_boot_files(source_path, bootloader=None):
         relative = (
             'grub/i386-pc/eltorito.img',
             'grub/i386-pc/boot_hybrid.img',
-            'grub/efi.img', 'grub/grub.cfg',
+            'grub/grub.cfg',
         )
     elif bootloader == 'syslinux-native':
         relative = (
             'syslinux/isolinux.bin', 'syslinux/isohdpfx.bin',
-            'syslinux/syslinux.cfg', 'grub/efi.img',
+            'syslinux/syslinux.cfg',
         )
     elif bootloader == 'syslinux-grub':
         relative = (
             'syslinux/isolinux.bin', 'syslinux/isohdpfx.bin',
-            'syslinux/syslinux.cfg', 'grub/efi.img',
+            'syslinux/syslinux.cfg',
             'grub/grub.cfg',
         )
     else:
         return tuple()
-    return tuple(os.path.join(boot, item) for item in relative)
+    return tuple(os.path.join(boot, item)
+                 for item in relative + _uefi_boot_relative(boot))
 
 
 def _menu_source_paths(source_path, bootloader, menu_locale):
@@ -7056,6 +7067,10 @@ def create_build_plan(project, source_info=None,
     expected_initramfs_targets = ['minios/' + item
                                   for item in initramfs_relative]
     expected_menu_targets = ['minios/' + item for item in menu_relative]
+    expected_uefi_targets = [
+        'minios/boot/' + item for item in _uefi_boot_relative(
+            os.path.join(source_info.source_path, 'boot'))
+    ] if boot and boot['bootloader'] != 'unknown' else []
     compatibility_symlink_targets = {}
     for kernel in kernel_relative:
         kernel_version = _kernel_version_from_name(posixpath.basename(kernel))
@@ -7208,9 +7223,7 @@ def create_build_plan(project, source_info=None,
             'compatibility_symlink_targets': compatibility_symlink_targets,
             'bios_required': bool(boot and boot['bootloader'] != 'unknown'),
             'bios_target': bios_target,
-            'uefi_targets': [
-                'minios/boot/grub/efi.img',
-            ] if boot and boot['bootloader'] != 'unknown' else [],
+            'uefi_targets': expected_uefi_targets,
             'session_capture': {
                 'requested': capture_requested,
                 'report_target': ('minios/session-capture.json'
@@ -9215,7 +9228,8 @@ def verify_iso(plan, runner=None, xorriso=None, unsquashfs=None):
             if _positive_boot_entries(boot_report, 'UEFI') < len(uefi_targets):
                 diagnostics.append(Diagnostic(
                     'error', 'iso_uefi_boot_entries_missing',
-                    'Expected two positive El Torito UEFI entries.', path))
+                    'Expected {} positive El Torito UEFI entries.'.format(
+                        len(uefi_targets)), path))
             for target in uefi_targets:
                 if '/' + target.lstrip('/') not in boot_report and target not in boot_report:
                     diagnostics.append(Diagnostic(

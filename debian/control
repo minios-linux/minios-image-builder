@@ -16,11 +16,11 @@ Depends: ${misc:Depends},
          mawk,
          xorriso,
          squashfs-tools,
-         minios-dpkg-state (>= 12.0.0),
          e2fsprogs
 Recommends: minios-tools (>= 1.6.3), minios-data-path,
             polkitd | policykit-1,
             pkexec | policykit-1
+Suggests: minios-dpkg-state (>= 12.0.0)
 Description: MiniOS image composition backend (minios-image-compose)
  minios-image-compose composes a bootable MiniOS ISO image from an immutable or
  identity-bound MiniOS source reference, ordered .sb modules and a live

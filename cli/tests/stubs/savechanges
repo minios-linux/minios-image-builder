@@ -109,7 +109,11 @@ symlink)
     ln -s /etc/passwd "$target"
     ;;
 *)
-    printf 'captured session module\n' >"$target"
+    if [[ -n ${SAVECHANGES_STUB_MODULE:-} ]]; then
+        cp -- "$SAVECHANGES_STUB_MODULE" "$target" || exit 19
+    else
+        printf 'captured session module\n' >"$target"
+    fi
     ;;
 esac
 
